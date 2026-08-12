@@ -286,6 +286,13 @@ class RealtimeSession(
         # Track last seen ordinals per role to avoid cross-role drops
         self._last_seen_user_ord: int = -1
         self._last_seen_agent_ord: int = -1
+        # When each user turn started speaking (time.time()), keyed by transcript
+        # ordinal. Ultravox finalizes user transcripts ~1-2s after the user spoke
+        # (often after the reply has begun), so the final transcript's timestamp
+        # cannot be trusted to order the turn. We capture the speech-onset time and
+        # surface it as InputTranscriptionCompleted.turn_started_at so the turn is
+        # stamped when the user actually started talking.
+        self._input_speech_started_at: dict[int, float] = {}
 
         self._bstream = utils.audio.AudioByteStream(
             self._opts.input_sample_rate,
@@ -599,6 +606,9 @@ class RealtimeSession(
             # Reset ordinal tracking on reconnect to avoid stale event issues
             self._last_seen_user_ord = -1
             self._last_seen_agent_ord = -1
+            # Ordinals restart with the new session, so drop any pending speech-start
+            # timestamps to avoid mapping them onto a fresh call's ordinals.
+            self._input_speech_started_at.clear()
 
             try:
                 # Create new Ultravox session
@@ -895,12 +905,22 @@ class RealtimeSession(
             )
 
         if event.role == "user":
+            self._last_seen_user_ord = event.ordinal
+            # Fallback for the first user turn: PlaybackClearBufferEvent does not fire
+            # before the agent has produced audio to clear, so no speech-start time was
+            # captured for this ordinal. Use the first transcript event as a proxy — it
+            # lands slightly after true onset but still well before the ~1-2s-late final.
+            if event.ordinal not in self._input_speech_started_at:
+                self._input_speech_started_at[event.ordinal] = time.time()
+
             # Keep local chat history in sync (append-only) only if transcript is non-empty
             if event.final and (event.text and event.text.strip()):
+                speech_start = self._input_speech_started_at.get(event.ordinal)
                 self._chat_ctx.add_message(
                     role="user",
                     content=event.text,
                     id=f"msg_user_{event.ordinal}",
+                    **({"created_at": speech_start} if speech_start else {}),
                 )
 
             if event.text:
@@ -910,12 +930,20 @@ class RealtimeSession(
                         item_id=f"msg_user_{event.ordinal}",
                         transcript=event.text,
                         is_final=event.final,
+                        # Pop once the turn is final (value consumed); keep it for
+                        # interim events so the final emission can still read it.
+                        turn_started_at=(
+                            self._input_speech_started_at.pop(event.ordinal, None)
+                            if event.final
+                            else self._input_speech_started_at.get(event.ordinal)
+                        ),
                     ),
                 )
                 if event.final:
                     self._last_user_final_ts = time.time()
 
         elif event.role == "agent":
+            self._last_seen_agent_ord = event.ordinal
             if self._current_generation is None or self._current_generation._done:
                 self._start_new_generation(created_ts=self._pick_created_timestamp())
 
@@ -1121,8 +1149,19 @@ class RealtimeSession(
         """Handle playback clear buffer events from Ultravox.
 
         This event is WebSocket-specific and indicates that the client should
-        clear any buffered audio output to prevent audio lag or overlapping.
+        clear any buffered audio output to prevent audio lag or overlapping. It is
+        the Ultravox analogue of OpenAI's ``input_audio_buffer.speech_started``: it
+        fires when the user starts speaking / barges in, marking the onset of the
+        next user turn.
+
+        The event carries no ordinal, so predict the ordinal the upcoming user
+        transcript will use. Ultravox ordinals are a single call-global sequence
+        shared by user and agent utterances, so the next ordinal is one past the
+        highest ordinal seen for either role.
         """
+        next_ord = max(self._last_seen_user_ord, self._last_seen_agent_ord) + 1
+        if next_ord not in self._input_speech_started_at:
+            self._input_speech_started_at[next_ord] = time.time()
         self.emit("input_speech_started", InputSpeechStartedEvent())
 
     def _handle_debug_event(self, event: DebugEvent) -> None:
