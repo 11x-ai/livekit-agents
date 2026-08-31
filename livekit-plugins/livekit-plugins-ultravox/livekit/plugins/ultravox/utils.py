@@ -26,7 +26,7 @@ def _tool_timeout(tool: Any) -> str | None:
 
 
 def parse_tools(tools: list[llm.FunctionTool | llm.RawFunctionTool]) -> list[dict[str, Any]]:
-    """Prepare tools for sending to Ultravox. https://docs.ultravox.ai/essentials/tools#creating-your-first-custom-tool"""
+    """Prepare tools for sending to Ultravox. https://docs.ultravox.ai/tools/custom/overview"""
 
     results: list[dict[str, Any]] = []
     for tool in tools:
